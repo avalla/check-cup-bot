@@ -3,6 +3,7 @@ import locale from 'date-fns/locale/it/index.js';
 import formatDistanceToNow from 'date-fns/formatDistanceToNow/index.js';
 import Bot from 'node-telegram-bot-api';
 import reserve from './reserve.js';
+import { splitMessage } from './split-message.js';
 import { loadRequests, saveRequests } from './store.js';
 
 const TOKEN = process.env.TELEGRAM_TOKEN;
@@ -50,7 +51,8 @@ function formatAppuntamenti(result) {
         isGoodPlace ? '✅' : '❌'
       } Data: ${isGoodDate ? '✅' : '❌'}`
   );
-  return `${result.cf} ${result.ricetta} :: ${result.info}${righe.join('\n')}`;
+  const dettaglio = righe.length > 0 ? righe.join('\n') : 'Nessuna disponibilità al momento, continuo a cercare.';
+  return `${result.cf} ${result.ricetta} :: ${result.info}${dettaglio}`;
 }
 
 function emptyResult(request) {
@@ -92,15 +94,47 @@ class TelegramBot {
   }
 
   _guard(handler) {
-    return async (msg, match) => {
-      printMsgInfo(msg);
-      if (!this._isAllowed(msg)) {
-        console.warn(`Comando rifiutato dalla chat non autorizzata ${msg.chat.id}`);
-        await this.bot.sendMessage(msg.chat.id, 'Non sei autorizzato a usare questo bot.');
-        return;
+    return (msg, match) =>
+      (async () => {
+        printMsgInfo(msg);
+        if (!this._isAllowed(msg)) {
+          console.warn(`Comando rifiutato dalla chat non autorizzata ${msg.chat.id}`);
+          await this.bot.sendMessage(msg.chat.id, 'Non sei autorizzato a usare questo bot.');
+          return;
+        }
+        await handler.call(this, msg, match);
+        // onText non gestisce le promise: una rejection qui chiuderebbe il processo
+        // e con lui tutte le ricerche in corso.
+      })().catch((error) => console.error(`Errore nel comando "${msg.text}"`, error));
+  }
+
+  /** Invii "best effort": un errore di Telegram non deve mai interrompere una ricerca. */
+  async _safe(description, fn) {
+    try {
+      return await fn();
+    } catch (error) {
+      console.error(`Telegram: ${description} fallito: ${error.message}`);
+      return undefined;
+    }
+  }
+
+  /** Testo lungo diviso in più messaggi, ognuno sotto il limite di Telegram. */
+  async _sendLong(chatId, text) {
+    const sent = [];
+    for (const chunk of splitMessage(text)) {
+      const message = await this._safe('sendMessage', () => this.bot.sendMessage(chatId, chunk));
+      if (message) {
+        sent.push(message);
       }
-      return handler.call(this, msg, match);
-    };
+    }
+    return sent;
+  }
+
+  /** Come documento e non come foto: le screenshot fullPage superano i limiti di proporzioni di sendPhoto. */
+  _sendScreenshot(chatId, image) {
+    return this._safe('invio screenshot', () =>
+      this.bot.sendDocument(chatId, image, {}, { filename: 'screenshot.png', contentType: 'image/png' })
+    );
   }
 
   async start() {
@@ -183,7 +217,7 @@ class TelegramBot {
       .filter(({ request }) => request.chatId === chatId)
       .map(({ result }) => formatAppuntamenti(result))
       .join('\n-------\n');
-    await this.bot.sendMessage(chatId, text || 'Ancora nessuna informazione...');
+    await this._sendLong(chatId, text || 'Ancora nessuna informazione...');
   }
 
   async _stop(msg, match) {
@@ -228,7 +262,7 @@ class TelegramBot {
     const { ricetta, cf, chatId } = request;
     let result = emptyResult(request);
     let counter = 1;
-    let previousMessage;
+    let previousMessages = [];
     let previousPhotoMessageId;
 
     while (true) {
@@ -240,24 +274,32 @@ class TelegramBot {
         }
         this._ricette.set(ricetta, { request, result });
 
-        if (result.appuntamenti.length > 0) {
-          if (previousMessage) {
-            await this.bot.deleteMessage(chatId, previousMessage.message_id);
+        // Anche con lista vuota si aggiorna il gruppo (altrimenti il bot resta muto per molti giri),
+        // ma non per i giri falliti: lì gli appuntamenti mancano perché non si è arrivati alla lista.
+        if (result.appuntamenti.length > 0 || (!result.error && !result.transientRetry)) {
+          for (const message of previousMessages) {
+            await this._safe('deleteMessage', () => this.bot.deleteMessage(chatId, message.message_id));
           }
-          previousMessage = await this.bot.sendMessage(chatId, formatAppuntamenti(result));
+          previousMessages = await this._sendLong(chatId, formatAppuntamenti(result));
 
-          // Send the latest screenshot and delete the previous one
+          // Invia l'ultima screenshot e cancella la precedente
           if (result.images.length > 0) {
             if (previousPhotoMessageId) {
-              await this.bot.deleteMessage(chatId, previousPhotoMessageId);
+              await this._safe('deleteMessage', () => this.bot.deleteMessage(chatId, previousPhotoMessageId));
             }
-            const photoMessage = await this.bot.sendPhoto(chatId, result.images[0]);
-            previousPhotoMessageId = photoMessage.message_id;
+            const photoMessage = await this._sendScreenshot(chatId, result.images[0]);
+            previousPhotoMessageId = photoMessage?.message_id;
           }
         }
       } catch (error) {
         console.error(error);
-        await this.bot.sendMessage(chatId, `Scusa, c'è stato un errore :( Riprovo tra poco.`);
+        // I timeout del CUP sono frequenti e si risolvono da soli al giro dopo: avvisare a ogni
+        // timeout riempiva la chat. Si segnalano solo gli errori inattesi.
+        if (error?.name !== 'TimeoutError') {
+          await this._safe('sendMessage', () =>
+            this.bot.sendMessage(chatId, `Scusa, c'è stato un errore :( Riprovo tra poco.`)
+          );
+        }
       }
 
       if (result.confirmed || result.error) {
@@ -265,9 +307,11 @@ class TelegramBot {
       }
 
       if (counter >= MAX_ATTEMPTS) {
-        await this.bot.sendMessage(
-          chatId,
-          `Ho raggiunto ${MAX_ATTEMPTS} tentativi per ${ricetta} senza trovare nulla. Mi fermo, rilancia /prenota se vuoi riprovare.`
+        await this._safe('sendMessage', () =>
+          this.bot.sendMessage(
+            chatId,
+            `Ho raggiunto ${MAX_ATTEMPTS} tentativi per ${ricetta} senza trovare nulla. Mi fermo, rilancia /prenota se vuoi riprovare.`
+          )
         );
         break;
       }
@@ -275,9 +319,11 @@ class TelegramBot {
       const minutes = randomIntFromInterval(0, 2) * 60;
       const seconds = randomIntFromInterval(0, 60);
       if (counter % 10 === 0) {
-        await this.bot.sendMessage(
-          chatId,
-          `Ho fatto ${counter} tentativi per prenotare la ${ricetta}. Continuo a cercare...`
+        await this._safe('sendMessage', () =>
+          this.bot.sendMessage(
+            chatId,
+            `Ho fatto ${counter} tentativi per prenotare la ${ricetta}. Continuo a cercare...`
+          )
         );
       }
       console.log(`${ricetta} aspetto ${minutes + seconds} secondi`);
@@ -289,24 +335,26 @@ class TelegramBot {
       counter++;
     }
 
+    // Prima si toglie la ricerca dallo stato: se un invio successivo fallisse o il processo
+    // cadesse, al riavvio non deve ripartire (né, peggio, riprenotare) una ricerca già chiusa.
+    this._ricette.delete(ricetta);
+    this._persist();
+
     if (result.confirmed) {
-      for (const image of result.images) {
-        await this.bot.sendPhoto(chatId, image);
-      }
       const daysToNow = formatDistanceToNow(result.confirmed.date, { locale });
       const friendlyDate = format(result.confirmed.date, 'EEEE d MMMM yyyy H:mm', { locale });
-      await this.bot.sendMessage(
+      await this._sendLong(
         chatId,
         `Prenotazione confermata tra ${daysToNow} 🍾\n${cf} ${ricetta}\n${result.info}\n${result.confirmed.address}\n${friendlyDate}`
       );
     } else if (result.error) {
-      for (const image of result.images) {
-        await this.bot.sendPhoto(chatId, image);
-      }
-      await this.bot.sendMessage(chatId, `Rimuovo ${cf} ${ricetta}\n${result.error}`);
+      await this._sendLong(chatId, `Rimuovo ${cf} ${ricetta}\n${result.error}`);
     }
-    this._ricette.delete(ricetta);
-    this._persist();
+    if (result.confirmed || result.error) {
+      for (const image of result.images) {
+        await this._sendScreenshot(chatId, image);
+      }
+    }
   }
 }
 
