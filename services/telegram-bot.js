@@ -15,7 +15,6 @@ const ALLOWED_CHAT_IDS = (process.env.CHAT_IDS ?? '')
   .split(',')
   .map((id) => id.trim())
   .filter(Boolean);
-const MAX_ATTEMPTS = 500;
 const DEFAULT_MAX_DAYS = 30;
 // Alla ripresa le ricerche partono scaglionate: ognuna apre un Chromium.
 const RESUME_STAGGER_MS = 10_000;
@@ -264,6 +263,8 @@ class TelegramBot {
     let counter = 1;
     let previousMessages = [];
     let previousPhotoMessageId;
+    let progressMessage;
+    let lastUnknownWarning;
 
     while (true) {
       try {
@@ -291,6 +292,18 @@ class TelegramBot {
             previousPhotoMessageId = photoMessage?.message_id;
           }
         }
+
+        // Avviso del CUP mai visto: si continua a cercare, ma si segnala (una volta per testo).
+        if (result.unknownWarning && result.unknownWarning !== lastUnknownWarning) {
+          lastUnknownWarning = result.unknownWarning;
+          await this._sendLong(
+            chatId,
+            `Il CUP segnala per la ${ricetta}: "${result.unknownWarning}". Lo considero temporaneo e continuo a cercare; usa /stop se vuoi fermarmi.`
+          );
+          if (result.images.length > 0) {
+            await this._sendScreenshot(chatId, result.images.at(-1));
+          }
+        }
       } catch (error) {
         console.error(error);
         // I timeout del CUP sono frequenti e si risolvono da soli al giro dopo: avvisare a ogni
@@ -306,20 +319,14 @@ class TelegramBot {
         break;
       }
 
-      if (counter >= MAX_ATTEMPTS) {
-        await this._safe('sendMessage', () =>
-          this.bot.sendMessage(
-            chatId,
-            `Ho raggiunto ${MAX_ATTEMPTS} tentativi per ${ricetta} senza trovare nulla. Mi fermo, rilancia /prenota se vuoi riprovare.`
-          )
-        );
-        break;
-      }
-
       const minutes = randomIntFromInterval(0, 2) * 60;
       const seconds = randomIntFromInterval(0, 60);
+      // Senza limite di tentativi il conteggio cresce all'infinito: resta solo l'ultimo messaggio.
       if (counter % 10 === 0) {
-        await this._safe('sendMessage', () =>
+        if (progressMessage) {
+          await this._safe('deleteMessage', () => this.bot.deleteMessage(chatId, progressMessage.message_id));
+        }
+        progressMessage = await this._safe('sendMessage', () =>
           this.bot.sendMessage(
             chatId,
             `Ho fatto ${counter} tentativi per prenotare la ${ricetta}. Continuo a cercare...`

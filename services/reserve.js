@@ -14,8 +14,23 @@ puppeteer.use(StealthPlugin());
 const CUP_URL = 'https://cup.isan.csi.it/web/guest/ricetta-dematerializzata';
 
 const MAX_WARNING_RETRIES = 5;
-// Guasto noto e transitorio del backend nazionale ricette: va ritentato, non abbandonato.
+// Guasto noto e frequente del backend nazionale ricette: si ritenta senza avvisare.
 const TRANSIENT_ERROR_MESSAGES = ['Impossibile recuperare la ricetta dematerializzata'];
+// Solo questi avvisi chiudono la ricerca: ogni altro avviso del CUP si considera temporaneo e si
+// ritenta (con un avviso in chat), perché abbandonare per un guasto passeggero è il danno peggiore.
+const PERMANENT_ERROR_PATTERNS = [/già presente/i]; // ricetta già prenotata
+
+/** Classifica un avviso del CUP e lo registra nel risultato. */
+function applyWarning(result, message) {
+  if (PERMANENT_ERROR_PATTERNS.some((re) => re.test(message))) {
+    result.error = message;
+  } else {
+    result.transientRetry = message;
+    if (!TRANSIENT_ERROR_MESSAGES.includes(message)) {
+      result.unknownWarning = message;
+    }
+  }
+}
 
 /**
  * page.screenshot() ritorna un Uint8Array: node-telegram-bot-api riconosce solo i Buffer
@@ -60,6 +75,7 @@ async function reserve({ chatId, cf, ricetta, maxDays = 30, zipFilter = '101[0-9
     confirmed: undefined,
     error: undefined,
     transientRetry: undefined,
+    unknownWarning: undefined,
     appuntamenti: [],
     images: [],
     cf,
@@ -101,13 +117,9 @@ async function reserve({ chatId, cf, ricetta, maxDays = 30, zipFilter = '101[0-9
       if (warning && counter < MAX_WARNING_RETRIES) {
         return checkAndClickSelector(selector, counter + 1);
       } else if (warning) {
-        const message = await warning?.evaluate((el) => el.textContent);
+        const message = (await warning.evaluate((el) => el.textContent))?.trim();
         console.log(`${ricetta} errore ${message}`);
-        if (TRANSIENT_ERROR_MESSAGES.includes(message?.trim())) {
-          result.transientRetry = message;
-        } else {
-          result.error = message;
-        }
+        applyWarning(result, message);
         result.images.push(await screenshot(page));
         return false;
       }
@@ -134,11 +146,7 @@ async function reserve({ chatId, cf, ricetta, maxDays = 30, zipFilter = '101[0-9
       }
       const message = (await warning.evaluate((el) => el.textContent))?.trim();
       console.log(`${ricetta} errore ${message}`);
-      if (TRANSIENT_ERROR_MESSAGES.includes(message)) {
-        result.transientRetry = message;
-      } else {
-        result.error = message;
-      }
+      applyWarning(result, message);
       result.images.push(await screenshot(page));
       return false;
     };
